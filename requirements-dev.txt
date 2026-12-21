@@ -1,0 +1,6 @@
+# Local development and test dependencies (install with: python -m pip install -r requirements-dev.txt).
+# These are host wheels for running unit tests, NOT the Lambda layer. The layer is built
+# from layers/requirements.txt by scripts/build_layer.py.
+boto3>=1.34
+numpy>=2.0,<3
+opencv-python-headless==4.10.0.84

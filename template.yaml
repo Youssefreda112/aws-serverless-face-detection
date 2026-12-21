@@ -1,0 +1,192 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  Serverless face detector. Images uploaded to the source S3 bucket trigger a
+  Lambda function that detects faces with OpenCV's YuNet DNN, draws bounding
+  boxes around them, and saves the annotated image to a separate destination
+  S3 bucket.
+
+Parameters:
+  BucketNamePrefix:
+    Type: String
+    Default: facebox
+    MinLength: 3
+    MaxLength: 22
+    AllowedPattern: "^[a-z0-9][a-z0-9-]*[a-z0-9]$"
+    ConstraintDescription: >-
+      Use 3-22 lowercase letters, numbers, or hyphens; start and end with a
+      letter or number. The prefix keeps the generated bucket names unique.
+  OutputPrefix:
+    Type: String
+    Default: processed/
+    MaxLength: 128
+    Description: >-
+      Key prefix for annotated images in the destination bucket. The default
+      "processed/" stores photo.jpg as processed/photo.jpg.
+  LambdaRoleArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional ARN of an existing IAM role for the Lambda function. Leave empty
+      to let SAM create a dedicated least-privilege role. In AWS Academy Learner
+      Lab (where creating IAM roles is blocked), pass the existing LabRole ARN:
+      arn:aws:iam::<ACCOUNT_ID>:role/LabRole
+
+Conditions:
+  CreateFunctionRole: !Equals [!Ref LambdaRoleArn, ""]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Buckets
+  # ---------------------------------------------------------------------------
+  SourceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${BucketNamePrefix}-source-${AWS::AccountId}-${AWS::Region}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  DestinationBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${BucketNamePrefix}-processed-${AWS::AccountId}-${AWS::Region}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # ---------------------------------------------------------------------------
+  # Lambda layer: OpenCV 4.10 (headless) + NumPy 1.26 for Python 3.12 / x86_64.
+  # Build layers/opencv-layer.zip with: python scripts/build_layer.py
+  # ---------------------------------------------------------------------------
+  OpenCvLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "${AWS::StackName}-opencv-py312"
+      Description: OpenCV 4.10 headless and NumPy 1.26 for Python 3.12 (x86_64)
+      ContentUri: layers/opencv-layer.zip
+      CompatibleRuntimes:
+        - python3.12
+      CompatibleArchitectures:
+        - x86_64
+      RetentionPolicy: Delete
+
+  # ---------------------------------------------------------------------------
+  # Dedicated least-privilege execution role (used when LambdaRoleArn is empty).
+  # AWS Academy Learner Lab blocks iam:CreateRole, so that environment passes
+  # the existing LabRole ARN and these two conditional resources are skipped.
+  # ---------------------------------------------------------------------------
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Condition: CreateFunctionRole
+    Properties:
+      Description: Execution role for the face detection Lambda function
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+
+  FunctionRolePolicy:
+    Type: AWS::IAM::Policy
+    Condition: CreateFunctionRole
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-face-box-s3-access"
+      Roles:
+        - !Ref FunctionRole
+      # Bucket ARNs are built from the same pseudo-parameters as the bucket names.
+      # Referencing SourceBucket here while also subscribing it to this function
+      # would make CloudFormation report a circular dependency.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ReadSourceImages
+            Effect: Allow
+            Action:
+              - s3:GetObject
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${BucketNamePrefix}-source-${AWS::AccountId}-${AWS::Region}/*"
+          - Sid: WriteProcessedImages
+            Effect: Allow
+            Action:
+              - s3:PutObject
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${BucketNamePrefix}-processed-${AWS::AccountId}-${AWS::Region}/*"
+
+  # ---------------------------------------------------------------------------
+  # Lambda function
+  # ---------------------------------------------------------------------------
+  FaceBoxFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Draws bounding boxes around faces (OpenCV YuNet) in S3 images and saves them to another bucket
+      CodeUri: src/
+      Handler: handler.lambda_handler
+      Runtime: python3.12
+      Architectures:
+        - x86_64
+      MemorySize: 512
+      Timeout: 60
+      Layers:
+        - !Ref OpenCvLayer
+      Environment:
+        Variables:
+          OUTPUT_BUCKET: !Sub "${BucketNamePrefix}-processed-${AWS::AccountId}-${AWS::Region}"
+          OUTPUT_PREFIX: !Ref OutputPrefix
+          FACE_MODEL_NAME: face_detection_yunet_2023mar.onnx
+          FACE_SCORE_THRESHOLD: "0.7"
+          FACE_NMS_THRESHOLD: "0.3"
+      # Empty LambdaRoleArn -> use the conditional least-privilege role above.
+      # Non-empty LambdaRoleArn -> use the existing role as-is (AWS Academy LabRole).
+      Role: !If
+        - CreateFunctionRole
+        - !GetAtt FunctionRole.Arn
+        - !Ref LambdaRoleArn
+      Events:
+        ImageUploaded:
+          Type: S3
+          Properties:
+            Bucket: !Ref SourceBucket
+            Events: s3:ObjectCreated:*
+
+Outputs:
+  SourceBucketName:
+    Description: Upload images to this bucket to trigger face detection.
+    Value: !Ref SourceBucket
+  DestinationBucketName:
+    Description: Bucket where images with bounding boxes are saved.
+    Value: !Ref DestinationBucket
+  OutputPrefix:
+    Description: Key prefix of processed images in the destination bucket.
+    Value: !Ref OutputPrefix
+  FaceBoxFunctionName:
+    Description: Name of the Lambda function.
+    Value: !Ref FaceBoxFunction
+  FaceBoxFunctionArn:
+    Description: ARN of the Lambda function.
+    Value: !GetAtt FaceBoxFunction.Arn
+  OpenCvLayerVersionArn:
+    Description: ARN of the published OpenCV Lambda layer version.
+    Value: !Ref OpenCvLayer
+  SourceBucketUri:
+    Description: S3 URI to use with the AWS CLI.
+    Value: !Sub "s3://${SourceBucket}"
+  DestinationBucketUri:
+    Description: S3 URI to use with the AWS CLI.
+    Value: !Sub "s3://${DestinationBucket}"
