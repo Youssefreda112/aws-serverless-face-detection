@@ -1,0 +1,21 @@
+# AWS SAM build output
+.aws-sam/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Temporary build files
+*.zip.tmp
+
+# Built Lambda layer artifact (rebuild with: python scripts/build_layer.py)
+layers/*.zip
+
+# Personal presentation and discussion notes (contain account-specific details)
+docs/discussion_ar.md
+docs/presentation_script_ar.md
